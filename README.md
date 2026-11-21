@@ -1,0 +1,78 @@
+# print-audio
+
+Store audio as a printed **polar spectrogram**, then play it back from a photo of the page.
+The point is to get a new kind of lossy "recording medium": printer, paper and camera
+flaws turn into sound artifacts that belong to this format.
+
+## Quick start
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e .
+
+# encode -> simulate a print+photo at a few damage levels -> decode, writing every stage to out/
+.venv/bin/print-audio roundtrip samples/synth.wav -s 0.2 0.6 1.0
+
+# or step by step
+.venv/bin/print-audio encode my.wav -p standard -o out        # -> out/my.pdf + out/my-p01.png ...
+.venv/bin/print-audio simulate out/my-p01.png -s 0.5 -o out   # fake phone photo
+.venv/bin/print-audio decode photo1.jpg photo2.jpg -o out/back.wav --debug
+```
+
+To try it for real, print the PDF (actual size or fit-to-page both work), photograph each page flat with
+all four corner marks visible, and `decode` the photos. Page order doesn't matter, because each page
+records its own number.
+
+## Reading the disc
+
+- **Angle = time.** Time runs clockwise from the line at 12 o'clock.
+- **Radius = frequency** on a mel scale, with lows at the center and highs at the rim.
+- **Darkness = loudness.** White paper is silence and black is the loudest moment in the file
+  (72 dB of range).
+
+Putting lows at the center works because of the geometry. The center has the least circumference,
+so it gets the fewest pixels per second. Low frequencies change slowly and need the least time detail,
+so they lose little there. This is roughly a constant-Q layout.
+
+| preset | per page | sample rate | top freq | radial bands |
+|---|---|---|---|---|
+| `lofi` | 30 s | 16 kHz | 5.5 kHz | 160 |
+| `standard` | 15 s | 22.05 kHz | 9.5 kHz | 256 |
+| `hifi` | 6 s | 32 kHz | 14.5 kHz | 384 |
+
+## What's on the page
+
+- **4 ArUco corner marks.** These give the initial perspective correction.
+- **Timing ring** (512 segments) and **center dot**. The decoder tracks about 250 ring segments and
+  uses them to fit the camera's **lens distortion**. It then re-rectifies the photo and measures any
+  remaining angular or radial warp.
+- **Start line** at 12 o'clock. It marks t = 0 and fixes the absolute rotation.
+- **16-step gray strip.** It calibrates the printer and camera tone curve, so ink density is measured
+  rather than assumed.
+- **48-bit header.** It holds the preset, page number, page count, total length and a checksum.
+- Lighting is flattened by fitting a smooth field to the blank paper margins.
+
+## Where the sound of the format comes from
+
+| on paper / in the photo | in the audio |
+|---|---|
+| no phase is stored at all | Griffin-Lim reconstruction: phasey, slightly metallic, "underwater" |
+| few pixels per second near the center | bass and kick drums smear in time |
+| blur along the circle | time smear, like reverb |
+| blur along the radius | frequency smear, chorus-like |
+| halftone dots, toner noise, JPEG | a quiet broadband "paper hiss" (`--gate 0.05` suppresses it) |
+| dot gain crushing dark tones | loud passages compress |
+| specks, smudges, pen marks | short tonal bursts at a specific time and pitch |
+| lens distortion (`--raw-geometry`) | wow and pitch drift |
+
+The `*-clean.wav` from `roundtrip` decodes the perfect page image. It isolates the format's built-in
+loss (mel pooling plus phase reconstruction) from the print-and-photo damage.
+
+## Code map
+
+- `print_audio/layout.py` holds page geometry and presets. It is the contract between encoder and decoder.
+- `print_audio/spectro.py` covers STFT, mel bands and Griffin-Lim (numpy only).
+- `print_audio/encode.py` renders audio to pages.
+- `print_audio/simulate.py` fakes printing (dot gain, banding, halftone, specks) and photographing
+  (perspective, barrel lens, defocus, lighting, noise, JPEG).
+- `print_audio/decode.py` handles registration, the lens fit, tone calibration, header, ring tracking
+  and sampling.

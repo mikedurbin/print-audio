@@ -1,0 +1,187 @@
+"""Audio -> printable polar-spectrogram pages."""
+
+from dataclasses import dataclass
+import math
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from scipy.ndimage import map_coordinates
+from scipy.signal import resample_poly
+
+from . import layout as L
+from .spectro import audio_to_bands_db, db_to_ink
+
+HEADER_VERSION = 1
+
+
+# --- header bits -----------------------------------------------------------
+@dataclass
+class Header:
+    preset_id: int
+    page_index: int  # 0-based
+    page_count: int
+    total_deciseconds: int  # length of the whole recording
+
+    def to_bits(self) -> list[int]:
+        fields = [(HEADER_VERSION, 4), (self.preset_id, 4), (self.page_index, 8),
+                  (self.page_count, 8), (self.total_deciseconds, 16)]
+        bits = []
+        for value, width in fields:
+            bits += [(value >> (width - 1 - i)) & 1 for i in range(width)]
+        bits += _checksum_bits(bits)
+        assert len(bits) == L.HEADER_BITS
+        return bits
+
+    @classmethod
+    def from_bits(cls, bits: list[int]) -> "Header":
+        if _checksum_bits(bits[:40]) != list(bits[40:48]):
+            raise ValueError("header checksum mismatch")
+
+        def take(a, b):
+            return int("".join(str(int(v)) for v in bits[a:b]), 2)
+
+        if take(0, 4) != HEADER_VERSION:
+            raise ValueError(f"unknown header version {take(0, 4)}")
+        return cls(take(4, 8), take(8, 16), take(16, 24), take(24, 40))
+
+
+def _checksum_bits(bits: list[int]) -> list[int]:
+    data = int("".join(str(int(b)) for b in bits), 2).to_bytes(5, "big")
+    c = (sum(data) * 31 + 0x5A) & 0xFF
+    return [(c >> (7 - i)) & 1 for i in range(8)]
+
+
+# --- audio loading -----------------------------------------------------------
+def load_audio(path: str, sr: int) -> np.ndarray:
+    import soundfile as sf
+
+    x, file_sr = sf.read(path, always_2d=True, dtype="float64")
+    x = x.mean(axis=1)
+    if file_sr != sr:
+        g = math.gcd(int(file_sr), sr)
+        x = resample_poly(x, sr // g, int(file_sr) // g)
+    return x
+
+
+# --- rendering ---------------------------------------------------------------
+def render_disc(ink: np.ndarray, supersample: int = 2) -> np.ndarray:
+    """Render one page's ink (n_bands, n_frames) as a polar image.
+
+    Returns a float32 ink image (1 = black) covering the data annulus's bounding
+    box, in page pixels, with top-left at (CX - R_OUT, CY - R_OUT).
+    """
+    n_bands, n_frames = ink.shape
+    size = 2 * L.R_OUT
+    s = supersample
+    big = np.zeros((size * s, size * s), np.float32)
+    dx = ((np.arange(size * s) + 0.5) / s - L.R_OUT).astype(np.float32)
+    chunk = 256
+    for y0 in range(0, size * s, chunk):
+        dy = ((np.arange(y0, min(y0 + chunk, size * s)) + 0.5) / s - L.R_OUT).astype(np.float32)[:, None]
+        r = np.hypot(dx[None, :], dy)
+        theta = np.mod(np.arctan2(dx[None, :], -dy), 2 * np.pi)  # clockwise from 12 o'clock
+        band = (r - L.R_IN) / (L.R_OUT - L.R_IN) * n_bands - 0.5
+        frame = (theta - L.THETA_START) / (L.THETA_END - L.THETA_START) * n_frames - 0.5
+        vals = map_coordinates(ink, [band.ravel(), frame.ravel()], order=1, mode="nearest").reshape(r.shape)
+        inside = (r >= L.R_IN) & (r <= L.R_OUT) & (theta >= L.THETA_START) & (theta <= L.THETA_END)
+        big[y0 : y0 + r.shape[0]] = np.where(inside, vals, 0.0)
+    return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
+
+
+def _font(size: int):
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # Pillow < 10.1
+        return ImageFont.load_default()
+
+
+def render_page(ink: np.ndarray, header: Header, label: str) -> Image.Image:
+    """Compose one full printable page (8-bit grayscale, 300 dpi)."""
+    page = np.zeros((L.PAGE_H, L.PAGE_W), np.float32)  # ink coverage, 0 = white
+
+    # data annulus
+    disc = render_disc(ink)
+    x0, y0 = int(L.CX - L.R_OUT), int(L.CY - L.R_OUT)
+    page[y0 : y0 + disc.shape[0], x0 : x0 + disc.shape[1]] = disc
+
+    # timing ring, center dot, start line (drawn with supersampled geometry)
+    s = 4
+    yy, xx = np.mgrid[0 : 2 * L.START_LINE_R_OUT + 20, 0 : 2 * L.START_LINE_R_OUT + 20].astype(np.float64)
+    ox, oy = L.CX - L.START_LINE_R_OUT - 10, L.CY - L.START_LINE_R_OUT - 10
+    acc = np.zeros(xx.shape, np.float32)
+    for sy in range(s):
+        for sx in range(s):
+            dx = ox + xx + (sx + 0.5) / s - L.CX
+            dy = oy + yy + (sy + 0.5) / s - L.CY
+            r = np.hypot(dx, dy)
+            th = np.mod(np.arctan2(dx, -dy), 2 * np.pi)
+            seg = np.floor(th / (2 * np.pi) * L.TIMING_SEGMENTS).astype(int)
+            ring = (r >= L.TIMING_R_IN) & (r <= L.TIMING_R_OUT) & (seg % 2 == 0)
+            dot = r <= L.CENTER_DOT_R
+            line = (np.abs(dx) <= L.START_LINE_HALF_W) & (dy < 0) & (r >= L.R_IN - 30) & (r <= L.START_LINE_R_OUT)
+            acc += (ring | dot | line).astype(np.float32)
+    acc /= s * s
+    sl = (slice(int(oy), int(oy) + acc.shape[0]), slice(int(ox), int(ox) + acc.shape[1]))
+    page[sl] = np.maximum(page[sl], acc)
+
+    # gray calibration strip
+    for i in range(L.GRAY_STEPS):
+        bx0, by0, bx1, by1 = L.gray_patch_box(i)
+        page[by0:by1, bx0:bx1] = i / (L.GRAY_STEPS - 1)
+
+    # header bits (black = 1)
+    for i, bit in enumerate(header.to_bits()):
+        bx0, by0, bx1, by1 = L.header_cell_box(i)
+        page[by0:by1, bx0:bx1] = float(bit)
+
+    # registration markers
+    aruco = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    for mid in L.MARKER_IDS:
+        m = cv2.aruco.generateImageMarker(aruco, mid, L.MARKER_SIZE)
+        mx, my = L.marker_origin(mid)
+        page[my : my + L.MARKER_SIZE, mx : mx + L.MARKER_SIZE] = 1.0 - m / 255.0
+
+    gray = np.clip(255.0 * (1.0 - page), 0, 255).astype(np.uint8)
+    im = Image.fromarray(gray, "L")
+
+    # outlines + text
+    d = ImageDraw.Draw(im)
+    gx0, gy0, _, gy1 = L.gray_patch_box(0)
+    gx1 = L.gray_patch_box(L.GRAY_STEPS - 1)[2]
+    d.rectangle([gx0 - 4, gy0 - 4, gx1 + 3, gy1 + 3], outline=0, width=2)
+    hx0, hy0, _, hy1 = L.header_cell_box(0)
+    hx1 = L.header_cell_box(L.HEADER_BITS - 1)[2]
+    d.rectangle([hx0 - 4, hy0 - 4, hx1 + 3, hy1 + 3], outline=0, width=2)
+    d.text((L.PAGE_W / 2, L.LABEL_Y), label, fill=0, font=_font(44), anchor="ma")
+    d.text((L.PAGE_W / 2, L.LABEL_Y + 70),
+           "print at actual size or fit-to-page · keep all four corner marks in the photo",
+           fill=90, font=_font(30), anchor="ma")
+    return im
+
+
+def _fmt_time(sec: float) -> str:
+    return f"{int(sec // 60)}:{sec % 60:04.1f}"
+
+
+def encode(audio_path: str, preset_name: str = "standard") -> tuple[list[Image.Image], L.Preset]:
+    p = L.PRESETS[preset_name]
+    x = load_audio(audio_path, p.sr)
+    total_sec = len(x) / p.sr
+    db = audio_to_bands_db(x, p)
+    ink = db_to_ink(db, p)  # normalized against the loudest moment of the whole file
+
+    fpp = p.frames_per_page
+    n_pages = max(1, math.ceil(total_sec / p.seconds - 1e-6))
+    if n_pages > 255:
+        raise ValueError(f"{n_pages} pages is too many; use a shorter clip or the lofi preset")
+    ink = np.pad(ink, ((0, 0), (0, max(0, n_pages * fpp - ink.shape[1]))))[:, : n_pages * fpp]  # pad with silence
+
+    pages = []
+    for i in range(n_pages):
+        header = Header(p.id, i, n_pages, min(int(round(total_sec * 10)), 65535))
+        t0, t1 = i * p.seconds, min((i + 1) * p.seconds, total_sec)
+        label = (f"print-audio · {p.name} · {p.sr / 1000:g} kHz · {p.fmin:g}-{p.fmax:g} Hz · "
+                 f"page {i + 1}/{n_pages} · {_fmt_time(t0)} to {_fmt_time(t1)}")
+        pages.append(render_page(ink[:, i * fpp : (i + 1) * fpp], header, label))
+    return pages, p
