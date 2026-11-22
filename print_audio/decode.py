@@ -127,7 +127,7 @@ def _blank_paper_mask() -> np.ndarray:
         m[max(0, y - pad) : y + L.MARKER_SIZE + pad, max(0, x - pad) : x + L.MARKER_SIZE + pad] = False
     yy, xx = np.mgrid[0 : L.PAGE_H, 0 : L.PAGE_W]
     m &= np.hypot(xx - L.CX, yy - L.CY) > L.TIMING_R_OUT + 70
-    m[L.GRAY_Y - 40 : L.LABEL_Y + 140, :] = False  # strip, header and label text
+    m[L.GRAY_Y - 40 : L.marker_origin(3)[1] - 20, :] = False  # strip, header and label text (up to 3 lines)
     return m
 
 

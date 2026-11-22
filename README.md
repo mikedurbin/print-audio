@@ -18,6 +18,15 @@ python3 -m venv .venv && .venv/bin/pip install -e .
 .venv/bin/print-audio decode photo1.jpg photo2.jpg -o out/back.wav --debug
 ```
 
+By default each page carries a technical caption (preset, frequency range, timestamps) plus printing
+instructions. `--label` replaces both with your own text: `{page}` and `{pages}` are filled in, `\n`
+starts a new line (up to 3 lines fit), and `--label ''` leaves the area blank. The decoder doesn't read
+the label, so it's purely for humans.
+
+```bash
+.venv/bin/print-audio encode song.wav --label 'For Dave, who likes a puzzle\nside {page} of {pages}'
+```
+
 To try it for real, print the PDF (actual size or fit-to-page both work), photograph each page flat with
 all four corner marks visible, and `decode` the photos. Page order doesn't matter, because each page
 records its own number.

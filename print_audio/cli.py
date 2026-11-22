@@ -39,7 +39,7 @@ def _unrolled(reads) -> np.ndarray:
 def cmd_encode(a):
     from .encode import encode
 
-    pages, p = encode(a.audio, a.preset)
+    pages, p = encode(a.audio, a.preset, a.label)
     _save_pages(pages, Path(a.out), Path(a.audio).stem)
 
 
@@ -83,7 +83,7 @@ def cmd_roundtrip(a):
     out = Path(a.out)
     stem = Path(a.audio).stem
     t = time.time()
-    pages, p = encode(a.audio, a.preset)
+    pages, p = encode(a.audio, a.preset, a.label)
     page_paths = _save_pages(pages, out, f"{stem}-{p.name}")
     print(f"  encode: {time.time() - t:.1f}s")
 
@@ -107,6 +107,10 @@ def cmd_roundtrip(a):
         print(f"  simulate+decode s={sev:g}: {time.time() - t:.1f}s")
 
 
+LABEL_HELP = ("custom text under the disc, replacing the technical caption and printing instructions; "
+              "{page} and {pages} are filled in, \\n starts a new line, '' prints nothing")
+
+
 def main(argv=None):
     from .layout import PRESETS
 
@@ -116,6 +120,8 @@ def main(argv=None):
     e = sub.add_parser("encode", help="audio file -> printable PDF/PNG pages")
     e.add_argument("audio")
     e.add_argument("-p", "--preset", choices=list(PRESETS), default="standard")
+    e.add_argument("--label", default=None,
+                   help=LABEL_HELP)
     e.add_argument("-o", "--out", default="out")
     e.set_defaults(func=cmd_encode)
 
@@ -143,6 +149,8 @@ def main(argv=None):
     r = sub.add_parser("roundtrip", help="encode + simulate + decode, writing every stage")
     r.add_argument("audio")
     r.add_argument("-p", "--preset", choices=list(PRESETS), default="standard")
+    r.add_argument("--label", default=None,
+                   help=LABEL_HELP)
     r.add_argument("-s", "--severity", type=float, nargs="+", default=[0.2, 0.6, 1.0])
     r.add_argument("--seed", type=int, default=1)
     r.add_argument("--iters", type=int, default=80)

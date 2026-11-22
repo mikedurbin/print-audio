@@ -1,7 +1,9 @@
 """Audio -> printable polar-spectrogram pages."""
 
 from dataclasses import dataclass
+import functools
 import math
+import subprocess
 
 import cv2
 import numpy as np
@@ -89,14 +91,28 @@ def render_disc(ink: np.ndarray, supersample: int = 2) -> np.ndarray:
     return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
 
 
-def _font(size: int):
+@functools.cache
+def _system_font_path() -> str | None:
+    """A system sans-serif font (covers dashes, accents etc. that Pillow's built-in font lacks)."""
     try:
-        return ImageFont.load_default(size=size)
-    except TypeError:  # Pillow < 10.1
-        return ImageFont.load_default()
+        out = subprocess.run(["fc-match", "-f", "%{file}", "sans-serif"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        return out if out.lower().endswith((".ttf", ".otf", ".ttc")) else None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
-def render_page(ink: np.ndarray, header: Header, label: str) -> Image.Image:
+def _font(size: int):
+    path = _system_font_path()
+    if path:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            pass
+    return ImageFont.load_default(size=size)
+
+
+def render_page(ink: np.ndarray, header: Header, label: str, instructions: bool = True) -> Image.Image:
     """Compose one full printable page (8-bit grayscale, 300 dpi)."""
     page = np.zeros((L.PAGE_H, L.PAGE_W), np.float32)  # ink coverage, 0 = white
 
@@ -153,10 +169,19 @@ def render_page(ink: np.ndarray, header: Header, label: str) -> Image.Image:
     hx0, hy0, _, hy1 = L.header_cell_box(0)
     hx1 = L.header_cell_box(L.HEADER_BITS - 1)[2]
     d.rectangle([hx0 - 4, hy0 - 4, hx1 + 3, hy1 + 3], outline=0, width=2)
-    d.text((L.PAGE_W / 2, L.LABEL_Y), label, fill=0, font=_font(44), anchor="ma")
-    d.text((L.PAGE_W / 2, L.LABEL_Y + 70),
-           "print at actual size or fit-to-page · keep all four corner marks in the photo",
-           fill=90, font=_font(30), anchor="ma")
+    if label:
+        font = _font(44)
+        x0, y0, x1, y1 = d.multiline_textbbox((L.PAGE_W / 2, L.LABEL_Y), label, font=font, anchor="ma",
+                                              align="center", spacing=14)
+        # must stay clear of the bottom corner marks
+        if x0 < L.MARKER_MARGIN or x1 > L.PAGE_W - L.MARKER_MARGIN or y1 > L.marker_origin(3)[1] - 30:
+            raise ValueError("label too long: use shorter lines (\\n starts a new line) or fewer lines")
+        d.multiline_text((L.PAGE_W / 2, L.LABEL_Y), label, fill=0, font=font, anchor="ma",
+                         align="center", spacing=14)
+    if instructions:
+        d.text((L.PAGE_W / 2, L.LABEL_Y + 70),
+               "print at actual size or fit-to-page · keep all four corner marks in the photo",
+               fill=90, font=_font(30), anchor="ma")
     return im
 
 
@@ -164,7 +189,10 @@ def _fmt_time(sec: float) -> str:
     return f"{int(sec // 60)}:{sec % 60:04.1f}"
 
 
-def encode(audio_path: str, preset_name: str = "standard") -> tuple[list[Image.Image], L.Preset]:
+def encode(audio_path: str, preset_name: str = "standard",
+           label: str | None = None) -> tuple[list[Image.Image], L.Preset]:
+    """label: custom text printed under the disc instead of the technical caption and
+    instructions. "{page}" and "{pages}" are filled in; "\\n" starts a new line; "" prints nothing."""
     p = L.PRESETS[preset_name]
     x = load_audio(audio_path, p.sr)
     total_sec = len(x) / p.sr
@@ -181,7 +209,12 @@ def encode(audio_path: str, preset_name: str = "standard") -> tuple[list[Image.I
     for i in range(n_pages):
         header = Header(p.id, i, n_pages, min(int(round(total_sec * 10)), 65535))
         t0, t1 = i * p.seconds, min((i + 1) * p.seconds, total_sec)
-        label = (f"print-audio · {p.name} · {p.sr / 1000:g} kHz · {p.fmin:g}-{p.fmax:g} Hz · "
-                 f"page {i + 1}/{n_pages} · {_fmt_time(t0)} to {_fmt_time(t1)}")
-        pages.append(render_page(ink[:, i * fpp : (i + 1) * fpp], header, label))
+        if label is None:
+            text = (f"print-audio · {p.name} · {p.sr / 1000:g} kHz · {p.fmin:g}-{p.fmax:g} Hz · "
+                    f"page {i + 1}/{n_pages} · {_fmt_time(t0)} to {_fmt_time(t1)}")
+        else:
+            text = (label.replace("\\n", "\n").replace("{pages}", str(n_pages))
+                    .replace("{page}", str(i + 1)))
+        pages.append(render_page(ink[:, i * fpp : (i + 1) * fpp], header, text,
+                                 instructions=label is None))
     return pages, p
