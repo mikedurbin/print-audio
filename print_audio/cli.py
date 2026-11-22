@@ -37,8 +37,16 @@ def _unrolled(reads) -> np.ndarray:
 
 
 def cmd_encode(a):
-    from .encode import encode
+    from .encode import blank_sheet, encode
 
+    if a.blank:
+        if a.audio:
+            sys.exit("--blank makes an empty sheet; don't pass an audio file with it")
+        pages, p = blank_sheet(a.preset, a.label, guides=not a.no_guides)
+        _save_pages(pages, Path(a.out), f"blank-{p.name}")
+        return
+    if not a.audio:
+        sys.exit("give an audio file to encode, or --blank for an empty drawing sheet")
     pages, p = encode(a.audio, a.preset, a.label)
     _save_pages(pages, Path(a.out), Path(a.audio).stem)
 
@@ -118,7 +126,10 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     e = sub.add_parser("encode", help="audio file -> printable PDF/PNG pages")
-    e.add_argument("audio")
+    e.add_argument("audio", nargs="?")
+    e.add_argument("--blank", action="store_true",
+                   help="make an empty sheet to draw on (faint pitch rings and second marks as guides)")
+    e.add_argument("--no-guides", action="store_true", help="with --blank: leave the disc completely empty")
     e.add_argument("-p", "--preset", choices=list(PRESETS), default="standard")
     e.add_argument("--label", default=None,
                    help=LABEL_HELP)
@@ -138,8 +149,9 @@ def main(argv=None):
     d.add_argument("-p", "--preset", choices=list(PRESETS), default=None,
                    help="force a preset (only needed if the header can't be read)")
     d.add_argument("--iters", type=int, default=80, help="Griffin-Lim iterations")
-    d.add_argument("--gate", type=float, default=0.0,
-                   help="treat ink below this level (0..1) as silence; tames paper hiss")
+    d.add_argument("--gate", type=float, default=None,
+                   help="treat ink below this level (0..1) as silence; tames paper hiss "
+                        "(default 0, or 0.3 for --blank drawing sheets so the guides stay silent)")
     d.add_argument("--raw-geometry", action="store_true",
                    help="read the disc using only the corner marks, skipping lens/timing-ring correction "
                         "(lets camera distortion through as wow and pitch drift)")

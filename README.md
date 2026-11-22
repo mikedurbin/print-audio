@@ -27,6 +27,32 @@ the label, so it's purely for humans.
 .venv/bin/print-audio encode song.wav --label 'For Dave, who likes a puzzle\nside {page} of {pages}'
 ```
 
+### Drawing sheets
+
+```bash
+.venv/bin/print-audio encode --blank -p standard -o out    # -> out/blank-standard.pdf
+# draw on the printout, photograph it, then:
+.venv/bin/print-audio decode drawing.jpg -o out/drawing.wav --debug
+```
+
+`--blank` prints an empty disc with all the registration marks. Faint dotted guides show each C
+(octave rings, labeled next to the start line) and each second (spokes, numbered outside the ring).
+`--no-guides` leaves the disc completely empty. The guides are printed light enough that the decoder
+gates them out. The header marks the sheet as a drawing, and the decoder then does four things:
+
+- treats ink below 0.3 as silence (`--gate` overrides this)
+- drops specks smaller than about 8 cells as dust
+- maps white-to-black onto 40 dB instead of 72, so a mid-gray mark is quieter but still audible
+- plays back at a fixed gain instead of normalizing, so an empty sheet stays silent
+
+What to draw:
+- **A circle arc** holds a steady pitch. Arcs on several rings make a chord.
+- **A spiral** glides in pitch.
+- **A radial stroke** is a click or snare hit. It covers every frequency, so it's much louder than a
+  ring.
+- **Shading** gives quieter noise, and **thickness** sets loudness. A broad marker is about 20 dB
+  louder than a ballpoint line, and a fine pen is quieter still.
+
 To try it for real, print the PDF (actual size or fit-to-page both work), photograph each page flat with
 all four corner marks visible, and `decode` the photos. Page order doesn't matter, because each page
 records its own number.

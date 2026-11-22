@@ -12,7 +12,7 @@ from scipy.ndimage import map_coordinates
 from scipy.signal import resample_poly
 
 from . import layout as L
-from .spectro import audio_to_bands_db, db_to_ink
+from .spectro import audio_to_bands_db, db_to_ink, hz_to_mel
 
 HEADER_VERSION = 1
 
@@ -135,7 +135,11 @@ def render_page(ink: np.ndarray, header: Header, label: str, instructions: bool 
             seg = np.floor(th / (2 * np.pi) * L.TIMING_SEGMENTS).astype(int)
             ring = (r >= L.TIMING_R_IN) & (r <= L.TIMING_R_OUT) & (seg % 2 == 0)
             dot = r <= L.CENTER_DOT_R
-            line = (np.abs(dx) <= L.START_LINE_HALF_W) & (dy < 0) & (r >= L.R_IN - 30) & (r <= L.START_LINE_R_OUT)
+            # inside the data ring the line tapers so it stays within the empty start gap
+            half_w = np.where(r <= L.R_OUT + 10,
+                              np.minimum(0.6 * r * math.tan(L.START_GAP / 2), L.START_LINE_HALF_W),
+                              L.START_LINE_HALF_W)
+            line = (np.abs(dx) <= half_w) & (dy < 0) & (r >= L.R_IN - 30) & (r <= L.START_LINE_R_OUT)
             acc += (ring | dot | line).astype(np.float32)
     acc /= s * s
     sl = (slice(int(oy), int(oy) + acc.shape[0]), slice(int(ox), int(ox) + acc.shape[1]))
@@ -218,3 +222,84 @@ def encode(audio_path: str, preset_name: str = "standard",
         pages.append(render_page(ink[:, i * fpp : (i + 1) * fpp], header, text,
                                  instructions=label is None))
     return pages, p
+
+
+# --- blank drawing sheets ------------------------------------------------------
+GUIDE_GRAY = 215  # faint enough to fall under the decoder's template gate, dark enough to see
+NOTE_NAMES = ["C", "D", "E", "F", "G", "A", "B"]
+NOTE_SEMITONES = [0, 2, 4, 5, 7, 9, 11]
+
+
+def note_hz(name: str, octave: int) -> float:
+    semis = NOTE_SEMITONES[NOTE_NAMES.index(name)] + 12 * (octave + 1)  # MIDI number
+    return 440.0 * 2 ** ((semis - 69) / 12)
+
+
+def freq_to_radius(f: float, p: L.Preset) -> float:
+    lo, hi = hz_to_mel(p.fmin), hz_to_mel(p.fmax)
+    return L.R_IN + (float(hz_to_mel(f)) - lo) / (hi - lo) * (L.R_OUT - L.R_IN)
+
+
+def time_to_theta(t: float, p: L.Preset) -> float:
+    return L.THETA_START + t / p.seconds * (L.THETA_END - L.THETA_START)
+
+
+def _polar_xy(r: float, th: float) -> tuple[float, float]:
+    return L.CX + r * math.sin(th), L.CY - r * math.cos(th)
+
+
+def draw_guides(im: Image.Image, p: L.Preset) -> None:
+    """Faint pitch rings and time spokes inside the disc; second marks outside it."""
+    d = ImageDraw.Draw(im)
+    dot = 1.6
+
+    def dots(points):
+        for x, y in points:
+            d.ellipse([x - dot, y - dot, x + dot, y + dot], fill=GUIDE_GRAY)
+
+    # pitch rings at every C (octave) the preset can hold, labelled just after the start line
+    label_font = _font(24)
+    last_label_r = -1e9
+    for octave in range(0, 10):
+        f = note_hz("C", octave)
+        if not p.fmin < f < p.fmax:
+            continue
+        r = freq_to_radius(f, p)
+        n = max(24, int(2 * math.pi * r / 14))
+        dots(_polar_xy(r, L.THETA_START + (L.THETA_END - L.THETA_START) * (k + 0.5) / n) for k in range(n))
+        if r - last_label_r >= 30:  # inner rings crowd together; label only where there's room
+            x, y = _polar_xy(r, L.THETA_START)
+            d.text((x + 10, y - 4), f"C{octave} · {f:.0f} Hz", fill=GUIDE_GRAY, font=label_font, anchor="lb")
+            last_label_r = r
+
+    # time spokes inside the disc, and ticks + numbers outside the timing ring
+    step = 1 if p.seconds <= 15 else 5
+    tick_font = _font(30)
+    for t in range(0, int(p.seconds) + 1):
+        th = time_to_theta(t, p)
+        if 0 < t < p.seconds:
+            n = int((L.R_OUT - L.R_IN) / 14)
+            dots(_polar_xy(L.R_IN + (L.R_OUT - L.R_IN) * (k + 0.5) / n, th) for k in range(n))
+        major = t % step == 0
+        r0, r1 = L.TIMING_R_OUT + 8, L.TIMING_R_OUT + (28 if major else 18)
+        d.line([_polar_xy(r0, th), _polar_xy(r1, th)], fill=0, width=3)
+        if major and 0 < t < p.seconds:
+            d.text(_polar_xy(L.TIMING_R_OUT + 52, th), f"{t}s", fill=60, font=tick_font, anchor="mm")
+
+
+def blank_sheet(preset_name: str = "standard", label: str | None = None,
+                guides: bool = True) -> tuple[list[Image.Image], L.Preset]:
+    """An empty disc to draw on. The header marks it as a template (length 0), which tells
+    the decoder to gate out the faint guides."""
+    p = L.PRESETS[preset_name]
+    ink = np.zeros((p.n_bands, p.frames_per_page))
+    header = Header(p.id, 0, 1, 0)
+    if label is None:
+        text = (f"print-audio drawing sheet · {p.name} · {p.seconds:g} s · {p.fmin:g}-{p.fmax:g} Hz\n"
+                "darker = louder · outward = higher · clockwise = later")
+    else:
+        text = label.replace("\\n", "\n").replace("{pages}", "1").replace("{page}", "1")
+    im = render_page(ink, header, text, instructions=False)
+    if guides:
+        draw_guides(im, p)
+    return [im], p

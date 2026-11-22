@@ -10,7 +10,7 @@ Steps per photo:
 Then all pages are concatenated and Griffin-Lim invents a phase for playback.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import warnings
 
 import cv2
@@ -20,6 +20,12 @@ from scipy.ndimage import map_coordinates
 from . import layout as L
 from .encode import Header
 from .spectro import griffin_lim, ink_to_magnitude
+
+
+TEMPLATE_GATE = 0.3  # ink below this is treated as silence on blank drawing sheets
+TEMPLATE_GAIN = 1000.0  # fixed playback gain for drawing sheets (see decode())
+TEMPLATE_MIN_MARK = 8  # drawing sheets: marks smaller than this many cells are dust, not drawing
+TEMPLATE_DB_RANGE = 40.0  # drawings: white-to-black spans 40 dB, so mid-gray is quieter, not silent
 
 
 class DecodeError(Exception):
@@ -126,7 +132,7 @@ def _blank_paper_mask() -> np.ndarray:
         x, y = L.marker_origin(mid)
         m[max(0, y - pad) : y + L.MARKER_SIZE + pad, max(0, x - pad) : x + L.MARKER_SIZE + pad] = False
     yy, xx = np.mgrid[0 : L.PAGE_H, 0 : L.PAGE_W]
-    m &= np.hypot(xx - L.CX, yy - L.CY) > L.TIMING_R_OUT + 70
+    m &= np.hypot(xx - L.CX, yy - L.CY) > L.TIMING_R_OUT + 110  # ring + second marks
     m[L.GRAY_Y - 40 : L.marker_origin(3)[1] - 20, :] = False  # strip, header and label text (up to 3 lines)
     return m
 
@@ -375,9 +381,27 @@ def read_page(photo: np.ndarray, preset_override: str | None = None, raw_geometr
     return PageRead(header, ink, ink_page, notes)
 
 
+def remove_specks(ink: np.ndarray, min_cells: int) -> np.ndarray:
+    """Zero out connected marks smaller than min_cells (toner specks, dust)."""
+    from scipy.ndimage import label
+
+    labels, n = label(ink > 0, structure=np.ones((3, 3)))
+    if n == 0:
+        return ink
+    sizes = np.bincount(labels.ravel())
+    small = sizes < min_cells
+    small[0] = False
+    return np.where(small[labels], 0.0, ink)
+
+
 def decode(photos: list[np.ndarray], preset_override: str | None = None, raw_geometry: bool = False,
-           gl_iters: int = 80, noise_gate: float = 0.0, seed: int = 0):
-    """Decode photos (any order) -> (audio, sample_rate, pages)."""
+           gl_iters: int = 80, noise_gate: float | None = None, seed: int = 0,
+           despeckle: int = TEMPLATE_MIN_MARK):
+    """Decode photos (any order) -> (audio, sample_rate, pages).
+
+    Drawing sheets (blank templates) get extra treatment: faint guides are gated out, specks
+    smaller than `despeckle` cells are dropped, darkness spans 40 dB, and playback uses a
+    fixed gain so an empty sheet stays quiet."""
     reads = [read_page(ph, preset_override, raw_geometry) for ph in photos]
     reads.sort(key=lambda r: r.header.page_index)
     ids = {r.header.preset_id for r in reads}
@@ -390,13 +414,23 @@ def decode(photos: list[np.ndarray], preset_override: str | None = None, raw_geo
         warnings.warn(f"pages present {[g + 1 for g in got]} of {expected}; missing pages are skipped")
 
     ink = np.concatenate([r.ink for r in reads], axis=1)
+    template = any(r.header.total_deciseconds == 0 for r in reads)
+    if noise_gate is None:  # drawing sheets: hide the faint printed guides
+        noise_gate = TEMPLATE_GATE if template else 0.0
     if noise_gate > 0:
         ink = np.where(ink < noise_gate, 0.0, (ink - noise_gate) / (1 - noise_gate))
+    if template and despeckle > 0:
+        ink = remove_specks(ink, despeckle)
     total = reads[0].header.total_deciseconds
     length = int(total / 10 * p.sr) if total and len(reads) == expected else None
-    mag = ink_to_magnitude(ink, p)
+    mag = ink_to_magnitude(ink, replace(p, db_range=TEMPLATE_DB_RANGE) if template else p)
     y = griffin_lim(mag, p.n_fft, p.hop, n_iter=gl_iters, seed=seed, length=length)
     peak = np.max(np.abs(y))
-    if peak > 0:
-        y = y / peak * 0.89  # -1 dBFS
+    if template:
+        # fixed gain so an empty sheet stays quiet instead of amplifying specks to full volume;
+        # only scale down if it would clip.
+        gain = min(TEMPLATE_GAIN, 0.89 / peak) if peak > 0 else 1.0
+    else:
+        gain = 0.89 / peak if peak > 0 else 1.0  # recordings: normalize to -1 dBFS
+    y = y * gain
     return y.astype(np.float32), p.sr, reads
